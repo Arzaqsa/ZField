@@ -1,4 +1,4 @@
-# ZField - Field Opportunity Ranking | v0.4
+# ZField - Field Opportunity Ranking | v0.5
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -125,11 +125,19 @@ def well_features(g):
         deferred = max(0.0, baseline - recent)
         if step_drop > 35:
             deferred = max(deferred, recent * step_drop / max(100 - step_drop, 1))
-    return last, recent, drop_pct, step_drop, wc_now, wc_rise, amps_slope, deferred
+    months_down = 0
+    for s in reversed(g["Status"].tolist()):
+        if s != "Producing":
+            months_down += 1
+        else:
+            break
+    if months_down:
+        deferred *= 0.97 ** months_down  # 3%/month decay while down
+    return last, recent, drop_pct, step_drop, wc_now, wc_rise, amps_slope, deferred, months_down
 
 rows = []
 for well, g in df.groupby("Well"):
-    last, recent, drop_pct, step_drop, wc_now, wc_rise, amps_slope, deferred = well_features(g)
+    last, recent, drop_pct, step_drop, wc_now, wc_rise, amps_slope, deferred, months_down = well_features(g)
     s_deferred = 40 * min(deferred / 1000, 1)
     s_water = 25 * max(min(max(wc_rise, 0) / 30, 1), min(max(wc_now - 50, 0) / 40, 1))
     s_esp = 20 * min(max(amps_slope, 0) / 3, 1)
@@ -138,10 +146,10 @@ for well, g in df.groupby("Well"):
     reasons = []
     if last["Status"] == "Dead":
         cat, action = "Dead - ESP Failure", "Pull ESP / restart screening"
-        reasons.append(f"Dead, was making {deferred:.0f} bpd")
+        reasons.append(f"Dead {months_down} months, was making {deferred:.0f} bpd after decay")
     elif last["Status"] == "Shut-in":
         cat, action = "Shut-in", "Restart screening"
-        reasons.append(f"Shut-in, was making {deferred:.0f} bpd")
+        reasons.append(f"Shut-in {months_down} months, was making {deferred:.0f} bpd after decay")
     elif wc_now > 60 or (wc_now > 50 and wc_rise > 15):
         cat, action = "Water Breakthrough", "PLT + shut-off screening"
         reasons.append(f"WC {wc_now:.0f}%, up {wc_rise:.0f} pts in 12m")
@@ -177,7 +185,7 @@ st.download_button("Download Ranking (.csv)", rank.to_csv().encode("utf-8"),
 
 # --- Intervention Portfolio ---
 st.markdown("### Intervention Portfolio")
-budget = st.slider("Budget ($)", 0, 2000000, 1000000, step=50000)
+budget = st.number_input("Budget ($)", min_value=0.0, value=1000000.0, step=50000.0, format="%.0f")
 candidates = rank[rank["Expected_Value_USD"] > 0].copy()
 candidates["EV_per_Dollar"] = candidates["Expected_Value_USD"] / candidates["Cost_USD"]
 candidates = candidates.sort_values("EV_per_Dollar", ascending=False)
@@ -238,4 +246,4 @@ fig.update_yaxes(title_text="Oil Rate (bpd)", secondary_y=False)
 fig.update_yaxes(title_text="Water Cut (%) / ESP Amps", secondary_y=True)
 st.plotly_chart(fig, use_container_width=True)
 
-st.caption("© 2026 Eng. Arzaq Al-Tairy | ZField v0.4")
+st.caption("© 2026 Eng. Arzaq Al-Tairy | ZField v0.5")
