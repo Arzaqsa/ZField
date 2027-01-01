@@ -1,4 +1,4 @@
-# ZField - Field Opportunity Ranking | v1.0
+# ZField - Field Opportunity Ranking | v2.0
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -7,11 +7,14 @@ from plotly.subplots import make_subplots
 from datetime import date
 
 st.set_page_config(page_title="ZField", layout="wide", page_icon="🛢️")
+rng = np.random.default_rng(42)
 
 REQUIRED = ["Well", "Field", "Date", "Oil_Rate_bpd", "WaterCut_pct", "Status"]
-OPTIONAL = ["GOR_scf_stb", "THP_psi", "Lift", "ESP_Amps"]
+OPTIONAL = ["GOR_scf_stb", "THP_psi", "Lift", "ESP_Amps",
+            "Reservoir_Pressure_psi", "BHP_psi"]
 STATUSES = ["Producing", "Shut-in", "Dead"]
-NUMERIC = ["Oil_Rate_bpd", "WaterCut_pct", "GOR_scf_stb", "THP_psi", "ESP_Amps"]
+NUMERIC = ["Oil_Rate_bpd", "WaterCut_pct", "GOR_scf_stb", "THP_psi", "ESP_Amps",
+           "Reservoir_Pressure_psi", "BHP_psi"]
 
 st.markdown("""
 <style>
@@ -32,7 +35,7 @@ st.markdown("""
   <div style="font-size:13px;letter-spacing:2px;opacity:0.75;">PETROLEUM ENGINEERING &nbsp;|&nbsp; PRODUCTION OPTIMIZATION</div>
   <h1 style="margin:6px 0 0 0;font-size:32px;">ZField</h1>
   <p style="margin:4px 0 0 0;font-size:16px;opacity:0.9;">Field Opportunity Ranking</p>
-  <p style="margin:8px 0 0 0;opacity:0.75;font-size:14px;">Upload field production. Get wells ranked by expected value, with reasons, economics, and an intervention portfolio.</p>
+  <p style="margin:8px 0 0 0;opacity:0.75;font-size:14px;">Arps decline per well, water-source diagnosis, PI where pressure exists, uncertainty ranges, and a facility-constrained portfolio.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -101,6 +104,9 @@ if zero_prod:
 nan_rate = int(df["Oil_Rate_bpd"].isna().sum())
 if nan_rate:
     issues.append(f"{nan_rate} rows with missing Oil_Rate")
+has_pressure = df["Reservoir_Pressure_psi"].notna().any() and df["BHP_psi"].notna().any()
+if not has_pressure:
+    issues.append("No pressure data: PI and true skin cannot be calculated - diagnosis stays screening level")
 df = df.sort_values(["Well", "Date"]).reset_index(drop=True)
 st.session_state["field_df"] = df
 field_name = str(df["Field"].dropna().iloc[0]) if df["Field"].notna().any() else "Field"
@@ -123,7 +129,7 @@ c4.metric("Producing Wells", producing_wells)
 st.dataframe(last_rows[["Well", "Date", "Oil_Rate_bpd", "WaterCut_pct", "Status", "Lift", "ESP_Amps"]],
              use_container_width=True, hide_index=True)
 
-# --- Economics ---
+# --- Economics & Constraints ---
 with st.sidebar:
     st.header("Economics")
     oil_price = st.number_input("Oil Price ($/bbl)", min_value=0.0, value=70.0, step=5.0)
@@ -135,22 +141,66 @@ with st.sidebar:
     cost_restart = st.number_input("Restart Cost ($)", min_value=0.0, value=50000.0, step=10000.0)
     cost_shutoff = st.number_input("Shut-off Cost ($)", min_value=0.0, value=150000.0, step=10000.0)
     cost_stim = st.number_input("Stimulation Cost ($)", min_value=0.0, value=120000.0, step=10000.0)
+    st.divider()
+    st.header("Constraints")
+    facility_cap = st.number_input("Facility Gain Cap (bpd, 0 = none)", min_value=0.0, value=0.0, step=100.0)
+    interference = st.number_input("Interference Haircut (%)", min_value=0.0, max_value=50.0, value=10.0, step=5.0)
 
 ECON = {
     "Dead - ESP Failure": (cost_esp, 0.80, 0.70),
     "Shut-in": (cost_restart, 0.70, 0.60),
-    "Water Breakthrough": (cost_shutoff, 0.40, 0.50),
+    "Water - Channeling": (cost_shutoff, 0.40, 0.50),
+    "Water - Coning": (cost_restart, 0.30, 0.55),
     "ESP at Risk": (cost_esp, 0.50, 0.60),
     "Sudden Drop - Skin?": (cost_stim, 0.60, 0.65),
     "Monitor": (0.0, 0.0, 0.0),
 }
 
-# --- Opportunity Ranking ---
-st.markdown("### Opportunity Ranking")
-
+# --- Engineering helpers ---
 def safe_mean(s):
     v = pd.to_numeric(s, errors="coerce").dropna()
     return float(v.mean()) if len(v) else 0.0
+
+def fit_arps(prod):
+    """Grid-search Arps b in [0, 1.5]; return qi, Di (/month), b, R2 on last 36 producing months."""
+    s = prod.tail(36)["Oil_Rate_bpd"].dropna().values
+    s = s[s > 0]
+    if len(s) < 8:
+        return (float(s[-1]) if len(s) else 0.0), 0.01, 0.0, 0.0
+    t = np.arange(len(s), dtype=float)
+    best = None
+    for b in np.arange(0.0, 1.51, 0.1):
+        if b < 0.05:
+            y = np.log(s)
+        else:
+            y = s ** (-b)
+        try:
+            slope, intercept = np.polyfit(t, y, 1)
+        except Exception:
+            continue
+        if b < 0.05:
+            qi, Di = np.exp(intercept), max(-slope, 0.0)
+            pred = qi * np.exp(-Di * t)
+        else:
+            if intercept <= 0 or slope <= 0:
+                continue
+            qi = intercept ** (-1.0 / b)
+            Di = slope / (b * intercept)
+            pred = qi / (1 + b * Di * t) ** (1.0 / b)
+        ss_res = float(np.sum((s - pred) ** 2))
+        ss_tot = float(np.sum((s - s.mean()) ** 2))
+        r2 = 1 - ss_res / ss_tot if ss_tot > 0 else 0.0
+        if best is None or ss_res < best[0]:
+            best = (ss_res, float(qi), float(min(Di, 0.5)), float(b), float(r2), len(s))
+    if best is None:
+        return float(s[-1]), 0.01, 0.0, 0.0
+    _, qi, Di, b, r2, n = best
+    return qi, Di, b, r2
+
+def arps_forecast(q_now, Di, b, months):
+    if b < 0.05:
+        return q_now * np.exp(-Di * months)
+    return q_now / (1 + b * Di * months) ** (1.0 / b)
 
 def well_features(g):
     g = g.sort_values("Date")
@@ -172,6 +222,11 @@ def well_features(g):
     wc_series = g["WaterCut_pct"].dropna()
     wc_old = float(wc_series.iloc[-13]) if len(wc_series) >= 13 else wc_now
     wc_rise = wc_now - wc_old
+    # Water source: coning WC tracks rate (positive corr), channeling WC rises as rate falls
+    wc_corr = 0.0
+    pair = prod.tail(24)[["Oil_Rate_bpd", "WaterCut_pct"]].dropna()
+    if len(pair) >= 8 and pair["Oil_Rate_bpd"].std() > 0 and pair["WaterCut_pct"].std() > 0:
+        wc_corr = float(pair["Oil_Rate_bpd"].corr(pair["WaterCut_pct"]))
     amps = prod.tail(6)["ESP_Amps"].dropna()
     amps_slope = 0.0
     if len(amps) >= 3 and amps.std() > 0:
@@ -179,6 +234,17 @@ def well_features(g):
             amps_slope = float(np.polyfit(range(len(amps)), amps, 1)[0])
         except Exception:
             amps_slope = 0.0
+    amps_hist = prod["ESP_Amps"].dropna()
+    amps_base = float(amps_hist.iloc[:12].median()) if len(amps_hist) >= 12 else np.nan
+    amps_dev = float((amps.iloc[-1] - amps_base) / amps_base * 100) if len(amps) and pd.notna(amps_base) and amps_base > 0 else 0.0
+    # PI where pressure exists
+    pi = np.nan
+    if has_pressure and len(prod):
+        pr = prod["Reservoir_Pressure_psi"].dropna()
+        bhp = prod["BHP_psi"].dropna()
+        if len(pr) and len(bhp) and pr.iloc[-1] > bhp.iloc[-1]:
+            pi = recent / (pr.iloc[-1] - bhp.iloc[-1])
+    qi, Di, b, r2 = fit_arps(prod)
     if last_row["Status"] != "Producing":
         deferred = safe_mean(prod.tail(3)["Oil_Rate_bpd"])
     else:
@@ -193,11 +259,16 @@ def well_features(g):
             break
     if months_down:
         deferred *= 0.97 ** months_down
-    return last_row, recent, drop_pct, step_drop, wc_now, wc_rise, amps_slope, deferred, months_down
+    return (last_row, recent, drop_pct, step_drop, wc_now, wc_rise, wc_corr,
+            amps_slope, amps_dev, pi, qi, Di, b, r2, deferred, months_down)
 
-rows = []
+# --- Opportunity Ranking ---
+st.markdown("### Opportunity Ranking")
+rows, decline_params = [], {}
 for well, g in df.groupby("Well"):
-    last_row, recent, drop_pct, step_drop, wc_now, wc_rise, amps_slope, deferred, months_down = well_features(g)
+    (last_row, recent, drop_pct, step_drop, wc_now, wc_rise, wc_corr,
+     amps_slope, amps_dev, pi, qi, Di, b, r2, deferred, months_down) = well_features(g)
+    decline_params[well] = (recent if last_row["Status"] == "Producing" else 0.0, Di, b)
     s_deferred = 40 * min(deferred / 1000, 1)
     s_water = 25 * max(min(max(wc_rise, 0) / 30, 1), min(max(wc_now - 50, 0) / 40, 1))
     s_esp = 20 * min(max(amps_slope, 0) / 3, 1)
@@ -211,35 +282,50 @@ for well, g in df.groupby("Well"):
         cat, action = "Shut-in", "Restart screening"
         reasons.append(f"Shut-in {months_down} months, was making {deferred:.0f} bpd after decay")
     elif wc_now > 60 or (wc_now > 50 and wc_rise > 15):
-        cat, action = "Water Breakthrough", "PLT + shut-off screening"
-        reasons.append(f"WC {wc_now:.0f}%, up {wc_rise:.0f} pts in 12m")
-    elif amps_slope > 2 and drop_pct > 15:
-        cat, action = "ESP at Risk", "ESP surveillance, plan pull"
-        reasons.append(f"Amps rising {amps_slope:.1f} A/month, rate down {drop_pct:.0f}%")
+        if wc_corr > 0.3:
+            cat, action = "Water - Coning", "Rate reduction / choke test, then re-evaluate"
+            reasons.append(f"WC {wc_now:.0f}% tracks rate (corr {wc_corr:.2f}) - coning signature")
+        else:
+            cat, action = "Water - Channeling", "PLT + shut-off screening"
+            reasons.append(f"WC {wc_now:.0f}%, up {wc_rise:.0f} pts in 12m, corr {wc_corr:.2f} - channeling signature")
+    elif (amps_slope > 2 or amps_dev > 15) and drop_pct > 15:
+        cat, action = "ESP at Risk", "ESP surveillance, check pump curve operating point"
+        reasons.append(f"Amps {amps_dev:+.0f}% vs baseline, slope {amps_slope:.1f} A/month, rate down {drop_pct:.0f}%")
     elif step_drop > 35:
-        cat, action = "Sudden Drop - Skin?", "Check skin / stimulation"
+        cat, action = "Sudden Drop - Skin?", "Pressure transient test, then stimulation screening"
         reasons.append(f"Abrupt drop {step_drop:.0f}% in history, sustained")
+        if pd.notna(pi):
+            reasons.append(f"PI {pi:.2f} bpd/psi")
     else:
         cat, action = "Monitor", "No action"
         reasons.append("Stable decline")
     if deferred > 0 and last_row["Status"] == "Producing":
         reasons.append(f"Deferred ~{deferred:.0f} bpd")
     cost, rec_factor, p_success = ECON[cat]
+    p_eff = p_success * (0.98 ** months_down)
     gain_bpd = deferred * rec_factor
-    annual_value = gain_bpd * 365 * netback * 0.85
-    expected_value = annual_value * p_success - cost
+    # First-year average from Arps instead of flat 85%
+    avg_factor = float(np.mean(arps_forecast(1.0, Di, b, np.arange(1, 13)))) if Di > 0 else 0.85
+    annual_value = gain_bpd * 365 * netback * avg_factor
+    expected_value = annual_value * p_eff - cost
     payout_days = cost / (gain_bpd * netback) if gain_bpd > 0 and cost > 0 and netback > 0 else 0.0
     rows.append({"Well": well, "Score": round(score, 1), "Category": cat,
                  "Deferred_bpd": round(deferred, 0), "Gain_bpd": round(gain_bpd, 0),
-                 "WC_now": round(wc_now, 0),
+                 "WC_now": round(wc_now, 0), "WC_corr": round(wc_corr, 2),
+                 "Decline_pct_m": round(Di * 100, 2), "Arps_b": round(b, 1),
+                 "Arps_R2": round(r2, 2),
+                 "PI_bpd_psi": round(pi, 2) if pd.notna(pi) else np.nan,
                  "Drop_pct": round(max(drop_pct, step_drop), 0), "Action": action,
-                 "Cost_USD": int(cost), "Payout_days": round(payout_days, 0),
+                 "Cost_USD": int(cost), "Success_pct": round(p_eff * 100, 0),
+                 "Payout_days": round(payout_days, 0),
                  "Expected_Value_USD": round(expected_value, 0),
                  "Reason": "; ".join(reasons)})
 
 rank = pd.DataFrame(rows).sort_values("Expected_Value_USD", ascending=False).reset_index(drop=True)
 rank.index += 1
 st.dataframe(rank, use_container_width=True)
+st.caption("Arps fit on last 36 producing months. Low R2 = decline fit unreliable, treat forecast with caution. "
+           "PI shown only where pressure data exists.")
 st.download_button("Download Ranking (.csv)", rank.to_csv().encode("utf-8"),
                    "zfield_ranking.csv", "text/csv", use_container_width=True)
 
@@ -250,25 +336,78 @@ candidates = rank[(rank["Expected_Value_USD"] > 0) & (rank["Cost_USD"] > 0)].cop
 if len(candidates):
     candidates["EV_per_Dollar"] = candidates["Expected_Value_USD"] / candidates["Cost_USD"]
     candidates = candidates.sort_values("EV_per_Dollar", ascending=False)
-selected_rows, spent = [], 0.0
+selected_rows, spent, gain_used = [], 0.0, 0.0
 for _, r in candidates.iterrows():
-    if spent + r["Cost_USD"] <= budget:
-        selected_rows.append(r)
-        spent += r["Cost_USD"]
+    if spent + r["Cost_USD"] > budget:
+        continue
+    if facility_cap > 0 and gain_used + r["Gain_bpd"] > facility_cap:
+        continue
+    selected_rows.append(r)
+    spent += r["Cost_USD"]
+    gain_used += r["Gain_bpd"]
 portfolio = pd.DataFrame(selected_rows)
+haircut = 1 - interference / 100.0
 if len(portfolio):
+    gain_adj = float(portfolio["Gain_bpd"].sum()) * haircut
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Interventions", len(portfolio))
     c2.metric("Total Cost", f"${spent:,.0f}")
-    c3.metric("Expected Gain", f"{portfolio['Gain_bpd'].sum():,.0f} bpd")
+    c3.metric("Expected Gain (adj.)", f"{gain_adj:,.0f} bpd")
     c4.metric("Expected Value", f"${portfolio['Expected_Value_USD'].sum():,.0f}")
-    st.dataframe(portfolio[["Well", "Category", "Gain_bpd", "Cost_USD",
+    st.dataframe(portfolio[["Well", "Category", "Gain_bpd", "Cost_USD", "Success_pct",
                             "Payout_days", "Expected_Value_USD"]],
                  use_container_width=True, hide_index=True)
+    st.caption(f"Gain adjusted for {interference:.0f}% interference haircut"
+               + (f"; facility cap {facility_cap:,.0f} bpd applied." if facility_cap > 0 else "."))
     if (portfolio["Payout_days"] < 7).any():
         st.warning("Payout under 7 days: check restart cost and deferred rate assumptions.")
+    # Monte Carlo uncertainty
+    n_sim = 2000
+    sim_ev = np.zeros(n_sim)
+    for _, r in portfolio.iterrows():
+        gain_sim = rng.lognormal(mean=np.log(max(r["Gain_bpd"], 1)), sigma=0.35, size=n_sim) * haircut
+        success = rng.random(n_sim) < (r["Success_pct"] / 100.0)
+        price_sim = rng.normal(netback, max(netback * 0.15, 1), n_sim).clip(min=0)
+        sim_ev += np.where(success, gain_sim * 365 * price_sim * 0.85, 0) - r["Cost_USD"]
+    p10, p50, p90 = np.percentile(sim_ev, [10, 50, 90])
+    prob_loss = float((sim_ev < 0).mean() * 100)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("EV P10", f"${p10:,.0f}")
+    c2.metric("EV P50", f"${p50:,.0f}")
+    c3.metric("EV P90", f"${p90:,.0f}")
+    c4.metric("Prob. of Loss", f"{prob_loss:.0f}%")
+    st.caption("Monte Carlo: gain lognormal (sigma 0.35), success Bernoulli per well, netback +/-15%. "
+               "P10 is the downside case, not the worst case.")
 else:
-    st.info("No interventions fit this budget.")
+    gain_adj, p10, p50, p90, prob_loss = 0.0, 0.0, 0.0, 0.0, 0.0
+    st.info("No interventions fit this budget / facility cap.")
+
+# --- Field Forecast (per-well Arps) ---
+st.markdown("### Field Forecast: Do Nothing vs Portfolio")
+field_hist = df.groupby("Date")["Oil_Rate_bpd"].sum().reset_index()
+future_dates = pd.date_range(field_hist["Date"].max() + pd.offsets.MonthBegin(1), periods=12, freq="MS")
+months = np.arange(1, 13)
+do_nothing = np.zeros(12)
+for well, (q_now, Di, b) in decline_params.items():
+    if q_now > 0:
+        do_nothing += arps_forecast(q_now, Di, b, months)
+med_Di = float(np.median([v[1] for v in decline_params.values()])) if decline_params else 0.01
+with_portfolio = do_nothing + gain_adj * np.exp(-med_Di * months)
+fig2 = go.Figure()
+fig2.add_trace(go.Scatter(x=field_hist["Date"], y=field_hist["Oil_Rate_bpd"],
+                          name="History", line=dict(color="#64748B", width=2)))
+fig2.add_trace(go.Scatter(x=future_dates, y=do_nothing, name="Do Nothing (Arps sum)",
+                          line=dict(color="#DC2626", width=2.5, dash="dash")))
+fig2.add_trace(go.Scatter(x=future_dates, y=with_portfolio, name="With Portfolio",
+                          line=dict(color="#16A34A", width=2.5)))
+fig2.update_layout(title="Field Oil Rate Forecast (12 months)", height=420,
+                   template="plotly_white", hovermode="x unified",
+                   legend=dict(orientation="h", y=1.12), yaxis_title="Oil Rate (bpd)")
+st.plotly_chart(fig2, use_container_width=True)
+extra_bbl = float((with_portfolio - do_nothing).sum() * 30.4)
+st.info(f"Portfolio adds ~{extra_bbl:,.0f} bbl in year 1 "
+        f"(~${extra_bbl * netback:,.0f} at netback, before success probability). "
+        f"Do-nothing declines from {field_rate:,.0f} to {do_nothing[-1]:,.0f} bpd in 12 months.")
 
 # --- Executive Report ---
 st.markdown("### Executive Report")
@@ -281,6 +420,7 @@ Date: {date.today().isoformat()} | Prepared by: Eng. Arzaq Al-Tairy
 - History: {df['Date'].nunique()} months, latest {df['Date'].max().date()}
 - Field oil rate (last month): {field_rate:,.0f} bpd
 - Data quality issues: {len(issues)}
+- Pressure data available: {'yes' if has_pressure else 'no - PI/skin not calculated'}
 
 ## Opportunities Found
 """
@@ -291,25 +431,33 @@ report += f"""
 """
 if len(portfolio):
     report += (f"- Interventions: {len(portfolio)} | Cost: ${spent:,.0f} | "
-               f"Expected gain: {portfolio['Gain_bpd'].sum():,.0f} bpd | "
-               f"Expected value: ${portfolio['Expected_Value_USD'].sum():,.0f}\n\n")
-    report += "| Well | Category | Gain (bpd) | Cost ($) | Payout (days) | Expected Value ($) |\n"
-    report += "|---|---|---|---|---|---|\n"
+               f"Expected gain (adj.): {gain_adj:,.0f} bpd | "
+               f"Expected value: ${portfolio['Expected_Value_USD'].sum():,.0f}\n"
+               f"- Uncertainty (Monte Carlo): P10 ${p10:,.0f} | P50 ${p50:,.0f} | P90 ${p90:,.0f} | "
+               f"Probability of loss {prob_loss:.0f}%\n\n")
+    report += "| Well | Category | Gain (bpd) | Cost ($) | Success (%) | Payout (days) | Expected Value ($) |\n"
+    report += "|---|---|---|---|---|---|---|\n"
     for _, r in portfolio.iterrows():
         report += (f"| {r['Well']} | {r['Category']} | {r['Gain_bpd']:,.0f} | "
-                   f"{r['Cost_USD']:,.0f} | {r['Payout_days']:.0f} | {r['Expected_Value_USD']:,.0f} |\n")
+                   f"{r['Cost_USD']:,.0f} | {r['Success_pct']:.0f} | {r['Payout_days']:.0f} | {r['Expected_Value_USD']:,.0f} |\n")
 else:
     report += "- No interventions fit this budget.\n"
 report += f"""
+## Forecast
+- Per-well Arps decline summed; do-nothing {field_rate:,.0f} to {do_nothing[-1]:,.0f} bpd in 12 months
+- Portfolio adds ~{extra_bbl:,.0f} bbl in year 1 before success probability
+
 ## Assumptions
 - Oil price ${oil_price:.0f}/bbl, opex + transport ${opex:.0f}/bbl, netback ${netback:.0f}/bbl
 - Costs: ESP pull ${cost_esp:,.0f}, restart ${cost_restart:,.0f}, shut-off ${cost_shutoff:,.0f}, stimulation ${cost_stim:,.0f}
-- Recovery factor and success probability by category (see ZField ECON table)
+- Recovery factor and success probability by category; success decays 2%/month while down
 - Deferred rate decays 3%/month while a well is down
-- First-year average rate = 85% of initial gain (decline adjustment)
+- First-year average from each well's Arps decline
+- Interference haircut {interference:.0f}% on portfolio gain; facility cap {'none' if facility_cap == 0 else f'{facility_cap:,.0f} bpd'}
+- Water source from WC-rate correlation: coning vs channeling (screening heuristic)
 - Screening level only: confirm with well tests, PLT, and pressure data before execution
 
-Generated by ZField v1.0
+Generated by ZField v2.0
 """
 with st.expander("Preview Report"):
     st.markdown(report)
@@ -319,7 +467,8 @@ if len(portfolio):
     for _, r in portfolio.iterrows():
         html_rows += (f"<tr><td>{r['Well']}</td><td>{r['Category']}</td>"
                       f"<td>{r['Gain_bpd']:,.0f}</td><td>${r['Cost_USD']:,.0f}</td>"
-                      f"<td>{r['Payout_days']:.0f}</td><td>${r['Expected_Value_USD']:,.0f}</td></tr>")
+                      f"<td>{r['Success_pct']:.0f}%</td><td>{r['Payout_days']:.0f}</td>"
+                      f"<td>${r['Expected_Value_USD']:,.0f}</td></tr>")
 opp_items = "".join(f"<li>{cat}: {n} wells</li>" for cat, n in cat_counts.items())
 html_report = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>ZField Report - {field_name}</title>
@@ -339,22 +488,29 @@ tr:nth-child(even) td{{background:#F1F5F9;}}
 <ul><li>Wells: {df['Well'].nunique()} ({producing_wells} producing)</li>
 <li>History: {df['Date'].nunique()} months, latest {df['Date'].max().date()}</li>
 <li>Field oil rate (last month): {field_rate:,.0f} bpd</li>
-<li>Data quality issues: {len(issues)}</li></ul>
+<li>Data quality issues: {len(issues)}</li>
+<li>Pressure data available: {'yes' if has_pressure else 'no - PI/skin not calculated'}</li></ul>
 <h2>Opportunities Found</h2><ul>{opp_items}</ul>
 <h2>Recommended Portfolio (Budget ${budget:,.0f})</h2>
 <p>Interventions: {len(portfolio)} | Cost: ${spent:,.0f} |
-Expected gain: {portfolio['Gain_bpd'].sum() if len(portfolio) else 0:,.0f} bpd |
+Expected gain (adj.): {gain_adj:,.0f} bpd |
 Expected value: ${portfolio['Expected_Value_USD'].sum() if len(portfolio) else 0:,.0f}</p>
-<table><tr><th>Well</th><th>Category</th><th>Gain (bpd)</th><th>Cost</th><th>Payout (days)</th><th>Expected Value</th></tr>
+<p>Uncertainty: P10 ${p10:,.0f} | P50 ${p50:,.0f} | P90 ${p90:,.0f} | Probability of loss {prob_loss:.0f}%</p>
+<table><tr><th>Well</th><th>Category</th><th>Gain (bpd)</th><th>Cost</th><th>Success</th><th>Payout (days)</th><th>Expected Value</th></tr>
 {html_rows}</table>
+<h2>Forecast</h2>
+<ul><li>Per-well Arps decline summed; do-nothing {field_rate:,.0f} to {do_nothing[-1]:,.0f} bpd in 12 months</li>
+<li>Portfolio adds ~{extra_bbl:,.0f} bbl in year 1 before success probability</li></ul>
 <h2>Assumptions</h2>
 <ul><li>Oil price ${oil_price:.0f}/bbl, opex + transport ${opex:.0f}/bbl, netback ${netback:.0f}/bbl</li>
 <li>Costs: ESP pull ${cost_esp:,.0f}, restart ${cost_restart:,.0f}, shut-off ${cost_shutoff:,.0f}, stimulation ${cost_stim:,.0f}</li>
-<li>Recovery factor and success probability by category</li>
+<li>Recovery factor and success probability by category; success decays 2%/month while down</li>
 <li>Deferred rate decays 3%/month while a well is down</li>
-<li>First-year average rate = 85% of initial gain (decline adjustment)</li>
+<li>First-year average from each well's Arps decline</li>
+<li>Interference haircut {interference:.0f}% on portfolio gain</li>
+<li>Water source from WC-rate correlation: coning vs channeling (screening heuristic)</li>
 <li>Screening level only: confirm with well tests, PLT, and pressure data before execution</li></ul>
-<p class="foot">Generated by ZField v1.0 | Eng. Arzaq Al-Tairy</p>
+<p class="foot">Generated by ZField v2.0 | Eng. Arzaq Al-Tairy</p>
 </body></html>"""
 st.download_button("Download Executive Report (.html)", html_report.encode("utf-8"),
                    "zfield_report.html", "text/html", use_container_width=True)
@@ -376,8 +532,14 @@ c1.metric("Category", info["Category"])
 c2.metric("Status", str(w_last["Status"]))
 c3.metric("Oil Rate", f"{rate_now:,.0f} bpd" if pd.notna(rate_now) else "N/A")
 c4.metric(wc_label, f"{last_wc:.0f}%" if pd.notna(last_wc) else "N/A")
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Decline", f"{info['Decline_pct_m']:.1f}%/month")
+c2.metric("Arps b", f"{info['Arps_b']:.1f}")
+c3.metric("Arps R2", f"{info['Arps_R2']:.2f}")
+c4.metric("PI (bpd/psi)", f"{info['PI_bpd_psi']:.2f}" if pd.notna(info["PI_bpd_psi"]) else "No pressure data")
 st.info(f"**Action:** {info['Action']}  |  **Reason:** {info['Reason']}  |  "
         f"**Deferred:** {info['Deferred_bpd']:.0f} bpd  |  "
+        f"**Success:** {info['Success_pct']:.0f}%  |  "
         f"**Expected Value:** ${info['Expected_Value_USD']:,.0f}  |  "
         f"**Payout:** {info['Payout_days']:.0f} days")
 
@@ -405,6 +567,6 @@ st.plotly_chart(fig, use_container_width=True)
 
 st.markdown("""
 <div style="text-align:center;color:#64748B;font-size:13px;margin-top:30px;border-top:1px solid #E2E8F0;padding-top:14px;">
-© 2026 Eng. Arzaq Al-Tairy &nbsp;|&nbsp; ZField v1.0 &nbsp;|&nbsp; Screening tool - confirm with well tests before execution
+© 2026 Eng. Arzaq Al-Tairy &nbsp;|&nbsp; ZField v2.0 &nbsp;|&nbsp; Screening tool - confirm with well tests before execution
 </div>
 """, unsafe_allow_html=True)
