@@ -1,4 +1,4 @@
-# ZField - Field Opportunity Ranking | v0.6
+# ZField - Field Opportunity Ranking | v0.7
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -47,7 +47,8 @@ for c in OPTIONAL:
 issues = []
 df["Well"] = df["Well"].astype(str).str.strip()
 df["Status"] = df["Status"].astype(str).str.strip().str.title().replace(
-    {"Shut In": "Shut-in", "Shutin": "Shut-in", "Nan": np.nan, "None": np.nan})
+    {"Shut In": "Shut-in", "Shutin": "Shut-in", "Shut-In": "Shut-in",
+     "Nan": np.nan, "None": np.nan})
 for c in NUMERIC:
     before = df[c].notna().sum()
     df[c] = pd.to_numeric(df[c], errors="coerce")
@@ -289,4 +290,4 @@ fig.update_yaxes(title_text="Oil Rate (bpd)", secondary_y=False)
 fig.update_yaxes(title_text="Water Cut (%) / ESP Amps", secondary_y=True)
 st.plotly_chart(fig, use_container_width=True)
 
-st.caption("© 2026 Eng. Arzaq Al-Tairy | ZField v0.6")
+st.caption("© 2026 Eng. Arzaq Al-Tairy | ZField v0.7")
