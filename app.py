@@ -1,4 +1,4 @@
-# ZField - Field Opportunity Ranking | v0.1
+# ZField - Field Opportunity Ranking | v0.2
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -75,17 +75,25 @@ c3.metric("Field Oil (last month)", f"{last['Oil_Rate_bpd'].sum():,.0f} bpd")
 c4.metric("Producing Wells", int((last["Status"] == "Producing").sum()))
 st.dataframe(last[["Well", "Date", "Oil_Rate_bpd", "WaterCut_pct", "Status", "Lift", "ESP_Amps"]],
              use_container_width=True, hide_index=True)
-st.caption("© 2026 Eng. Arzaq Al-Tairy | ZField v0.1")
+
 # --- Opportunity Ranking ---
 st.markdown("### Opportunity Ranking")
 
 def well_features(g):
     g = g.sort_values("Date")
     last = g.iloc[-1]
-    prod = g[g["Status"] == "Producing"]
+    prod = g[g["Status"] == "Producing"].reset_index(drop=True)
     recent = prod.tail(3)["Oil_Rate_bpd"].mean() if len(prod) else 0
     baseline = prod.iloc[-12:-6]["Oil_Rate_bpd"].mean() if len(prod) >= 12 else recent
     drop_pct = max(0.0, (baseline - recent) / baseline * 100) if baseline > 0 else 0
+    # Biggest abrupt step down anywhere in history (skin signature)
+    step_drop, step_at = 0.0, -1
+    if len(prod) >= 18:
+        roll = prod["Oil_Rate_bpd"].rolling(6).mean()
+        for i in range(6, len(prod) - 6):
+            before, after = roll.iloc[i], roll.iloc[i + 6]
+            if before > 0 and (before - after) / before * 100 > step_drop:
+                step_drop, step_at = (before - after) / before * 100, i
     wc_now = float(last["WaterCut_pct"]) if pd.notna(last["WaterCut_pct"]) else 0
     wc_old = float(g.iloc[-13]["WaterCut_pct"]) if len(g) >= 13 else wc_now
     wc_rise = wc_now - wc_old
@@ -95,15 +103,17 @@ def well_features(g):
         deferred = float(prod.tail(3)["Oil_Rate_bpd"].mean()) if len(prod) else 0
     else:
         deferred = max(0.0, baseline - recent)
-    return last, recent, drop_pct, wc_now, wc_rise, amps_slope, deferred
+        if step_drop > 35:
+            deferred = max(deferred, recent * step_drop / max(100 - step_drop, 1))
+    return last, recent, drop_pct, step_drop, wc_now, wc_rise, amps_slope, deferred
 
 rows = []
 for well, g in df.groupby("Well"):
-    last, recent, drop_pct, wc_now, wc_rise, amps_slope, deferred = well_features(g)
+    last, recent, drop_pct, step_drop, wc_now, wc_rise, amps_slope, deferred = well_features(g)
     s_deferred = 40 * min(deferred / 1000, 1)
-    s_water = 25 * min(max(wc_rise, 0) / 30, 1) if wc_now > 50 else 0
+    s_water = 25 * max(min(max(wc_rise, 0) / 30, 1), min(max(wc_now - 50, 0) / 40, 1))
     s_esp = 20 * min(max(amps_slope, 0) / 3, 1)
-    s_drop = 15 * min(drop_pct / 50, 1)
+    s_drop = 15 * min(max(drop_pct, step_drop) / 50, 1)
     score = s_deferred + s_water + s_esp + s_drop
     reasons = []
     if last["Status"] == "Dead":
@@ -112,15 +122,15 @@ for well, g in df.groupby("Well"):
     elif last["Status"] == "Shut-in":
         cat, action = "Shut-in", "Restart screening"
         reasons.append(f"Shut-in, was making {deferred:.0f} bpd")
-    elif wc_now > 70 and wc_rise > 15:
+    elif wc_now > 60 or (wc_now > 50 and wc_rise > 15):
         cat, action = "Water Breakthrough", "PLT + shut-off screening"
         reasons.append(f"WC {wc_now:.0f}%, up {wc_rise:.0f} pts in 12m")
     elif amps_slope > 2 and drop_pct > 15:
         cat, action = "ESP at Risk", "ESP surveillance, plan pull"
         reasons.append(f"Amps rising {amps_slope:.1f} A/month, rate down {drop_pct:.0f}%")
-    elif drop_pct > 35:
+    elif step_drop > 35:
         cat, action = "Sudden Drop - Skin?", "Check skin / stimulation"
-        reasons.append(f"Rate down {drop_pct:.0f}% vs baseline")
+        reasons.append(f"Abrupt drop {step_drop:.0f}% in history, sustained")
     else:
         cat, action = "Monitor", "No action"
         reasons.append("Stable decline")
@@ -128,7 +138,7 @@ for well, g in df.groupby("Well"):
         reasons.append(f"Deferred ~{deferred:.0f} bpd")
     rows.append({"Well": well, "Score": round(score, 1), "Category": cat,
                  "Deferred_bpd": round(deferred, 0), "WC_now": round(wc_now, 0),
-                 "Drop_pct": round(drop_pct, 0), "Action": action,
+                 "Drop_pct": round(max(drop_pct, step_drop), 0), "Action": action,
                  "Reason": "; ".join(reasons)})
 
 rank = pd.DataFrame(rows).sort_values("Score", ascending=False).reset_index(drop=True)
@@ -136,3 +146,4 @@ rank.index += 1
 st.dataframe(rank, use_container_width=True)
 st.download_button("Download Ranking (.csv)", rank.to_csv().encode("utf-8"),
                    "zfield_ranking.csv", "text/csv", use_container_width=True)
+st.caption("© 2026 Eng. Arzaq Al-Tairy | ZField v0.2")
