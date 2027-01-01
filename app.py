@@ -1,9 +1,10 @@
-# ZField - Field Opportunity Ranking | v0.7
+# ZField - Field Opportunity Ranking | v0.8
 import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from datetime import date
 
 st.set_page_config(page_title="ZField", layout="wide", page_icon="🛢️")
 
@@ -13,9 +14,25 @@ STATUSES = ["Producing", "Shut-in", "Dead"]
 NUMERIC = ["Oil_Rate_bpd", "WaterCut_pct", "GOR_scf_stb", "THP_psi", "ESP_Amps"]
 
 st.markdown("""
-<div style="background:linear-gradient(135deg,#0F172A,#1E3A8A);padding:22px;border-radius:12px;color:white;">
-  <h1 style="margin:0;font-size:28px;">ZField - Field Opportunity Ranking</h1>
-  <p style="margin:6px 0 0 0;opacity:0.85;">Upload field production. Get wells ranked by opportunity, with reasons.</p>
+<style>
+    .block-container {padding-top: 1.2rem; max-width: 1400px;}
+    h3 {color:#0F172A; border-bottom:2px solid #1E3A8A; padding-bottom:6px; margin-top:28px;}
+    [data-testid="stMetric"] {
+        background:#F1F5F9; border:1px solid #CBD5E1; border-left:4px solid #1E3A8A;
+        border-radius:8px; padding:12px 14px;}
+    [data-testid="stMetricLabel"] {color:#475569; font-size:13px;}
+    [data-testid="stMetricValue"] {color:#0F172A; font-size:24px; font-weight:700;}
+    [data-testid="stSidebar"] {background:#0F172A;}
+    [data-testid="stSidebar"] * {color:#E2E8F0 !important;}
+    [data-testid="stSidebar"] input {background:#1E293B !important; color:#F8FAFC !important;}
+    .stDownloadButton button {background:#1E3A8A; color:white; border:none; font-weight:600;}
+    .stDownloadButton button:hover {background:#2563EB; color:white;}
+</style>
+<div style="background:linear-gradient(135deg,#0F172A,#1E3A8A);padding:26px 28px;border-radius:14px;color:white;box-shadow:0 4px 14px rgba(15,23,42,0.25);">
+  <div style="font-size:13px;letter-spacing:2px;opacity:0.75;">PETROLEUM ENGINEERING &nbsp;|&nbsp; PRODUCTION OPTIMIZATION</div>
+  <h1 style="margin:6px 0 0 0;font-size:32px;">ZField</h1>
+  <p style="margin:4px 0 0 0;font-size:16px;opacity:0.9;">Field Opportunity Ranking</p>
+  <p style="margin:8px 0 0 0;opacity:0.75;font-size:14px;">Upload field production. Get wells ranked by expected value, with reasons, economics, and an intervention portfolio.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -86,6 +103,7 @@ if nan_rate:
     issues.append(f"{nan_rate} rows with missing Oil_Rate")
 df = df.sort_values(["Well", "Date"]).reset_index(drop=True)
 st.session_state["field_df"] = df
+field_name = str(df["Field"].dropna().iloc[0]) if df["Field"].notna().any() else "Field"
 
 st.markdown("### Data Quality")
 if issues:
@@ -95,10 +113,11 @@ else:
     st.success("No data quality issues found.")
 
 last = df.groupby("Well").tail(1)
+field_rate = float(last["Oil_Rate_bpd"].sum(skipna=True))
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Wells", df["Well"].nunique())
-c2.metric("Months", df["Date"].nunique())
-c3.metric("Field Oil (last month)", f"{last['Oil_Rate_bpd'].sum(skipna=True):,.0f} bpd")
+c2.metric("Months of History", df["Date"].nunique())
+c3.metric("Field Oil (last month)", f"{field_rate:,.0f} bpd")
 c4.metric("Producing Wells", int((last["Status"] == "Producing").sum()))
 st.dataframe(last[["Well", "Date", "Oil_Rate_bpd", "WaterCut_pct", "Status", "Lift", "ESP_Amps"]],
              use_container_width=True, hide_index=True)
@@ -107,6 +126,10 @@ st.dataframe(last[["Well", "Date", "Oil_Rate_bpd", "WaterCut_pct", "Status", "Li
 with st.sidebar:
     st.header("Economics")
     oil_price = st.number_input("Oil Price ($/bbl)", min_value=0.0, value=70.0, step=5.0)
+    opex = st.number_input("Opex + Transport ($/bbl)", min_value=0.0, value=15.0, step=1.0)
+    netback = max(oil_price - opex, 0.0)
+    st.caption(f"Netback: ${netback:.0f}/bbl")
+    st.divider()
     cost_esp = st.number_input("ESP Pull Cost ($)", min_value=0.0, value=250000.0, step=10000.0)
     cost_restart = st.number_input("Restart Cost ($)", min_value=0.0, value=50000.0, step=10000.0)
     cost_shutoff = st.number_input("Shut-off Cost ($)", min_value=0.0, value=150000.0, step=10000.0)
@@ -202,9 +225,9 @@ for well, g in df.groupby("Well"):
         reasons.append(f"Deferred ~{deferred:.0f} bpd")
     cost, rec_factor, p_success = ECON[cat]
     gain_bpd = deferred * rec_factor
-    annual_value = gain_bpd * 365 * oil_price * 0.85
+    annual_value = gain_bpd * 365 * netback * 0.85
     expected_value = annual_value * p_success - cost
-    payout_days = cost / (gain_bpd * oil_price) if gain_bpd > 0 and cost > 0 and oil_price > 0 else 0.0
+    payout_days = cost / (gain_bpd * netback) if gain_bpd > 0 and cost > 0 and netback > 0 else 0.0
     rows.append({"Well": well, "Score": round(score, 1), "Category": cat,
                  "Deferred_bpd": round(deferred, 0), "Gain_bpd": round(gain_bpd, 0),
                  "WC_now": round(wc_now, 0),
@@ -246,6 +269,52 @@ if len(portfolio):
 else:
     st.info("No interventions fit this budget.")
 
+# --- Executive Report ---
+st.markdown("### Executive Report")
+cat_counts = rank[rank["Category"] != "Monitor"]["Category"].value_counts()
+report = f"""# ZField Executive Report - {field_name}
+Date: {date.today().isoformat()} | Prepared by: Eng. Arzaq Al-Tairy
+
+## Field Status
+- Wells: {df['Well'].nunique()} ({int((last['Status'] == 'Producing').sum())} producing)
+- History: {df['Date'].nunique()} months, latest {df['Date'].max().date()}
+- Field oil rate (last month): {field_rate:,.0f} bpd
+- Data quality issues: {len(issues)}
+
+## Opportunities Found
+"""
+for cat, n in cat_counts.items():
+    report += f"- {cat}: {n} wells\n"
+report += f"""
+## Recommended Portfolio (Budget ${budget:,.0f})
+"""
+if len(portfolio):
+    report += (f"- Interventions: {len(portfolio)} | Cost: ${spent:,.0f} | "
+               f"Expected gain: {portfolio['Gain_bpd'].sum():,.0f} bpd | "
+               f"Expected value: ${portfolio['Expected_Value_USD'].sum():,.0f}\n\n")
+    report += "| Well | Category | Gain (bpd) | Cost ($) | Payout (days) | Expected Value ($) |\n"
+    report += "|---|---|---|---|---|---|\n"
+    for _, r in portfolio.iterrows():
+        report += (f"| {r['Well']} | {r['Category']} | {r['Gain_bpd']:,.0f} | "
+                   f"{r['Cost_USD']:,.0f} | {r['Payout_days']:.0f} | {r['Expected_Value_USD']:,.0f} |\n")
+else:
+    report += "- No interventions fit this budget.\n"
+report += f"""
+## Assumptions
+- Oil price ${oil_price:.0f}/bbl, opex + transport ${opex:.0f}/bbl, netback ${netback:.0f}/bbl
+- Costs: ESP pull ${cost_esp:,.0f}, restart ${cost_restart:,.0f}, shut-off ${cost_shutoff:,.0f}, stimulation ${cost_stim:,.0f}
+- Recovery factor and success probability by category (see ZField ECON table)
+- Deferred rate decays 3%/month while a well is down
+- First-year average rate = 85% of initial gain (decline adjustment)
+- Screening level only: confirm with well tests, PLT, and pressure data before execution
+
+Generated by ZField v0.8
+"""
+with st.expander("Preview Report"):
+    st.markdown(report)
+st.download_button("Download Executive Report (.md)", report.encode("utf-8"),
+                   "zfield_report.md", "text/markdown", use_container_width=True)
+
 # --- Well Card ---
 st.markdown("### Well Card")
 selected = st.selectbox("Select Well", rank["Well"].tolist())
@@ -284,10 +353,14 @@ for _, r in changes.iloc[1:].iterrows():
     fig.add_vline(x=r["Date"].timestamp() * 1000, line_dash="dash", line_color="red", opacity=0.6)
     fig.add_annotation(x=r["Date"], y=1.02, yref="paper", text=str(r["Status"]),
                        showarrow=False, font=dict(color="red", size=11))
-fig.update_layout(title=f"{selected} - Production History", height=450,
+fig.update_layout(title=f"{selected} - Production History", height=450, template="plotly_white",
                   hovermode="x unified", legend=dict(orientation="h", y=1.12))
 fig.update_yaxes(title_text="Oil Rate (bpd)", secondary_y=False)
 fig.update_yaxes(title_text="Water Cut (%) / ESP Amps", secondary_y=True)
 st.plotly_chart(fig, use_container_width=True)
 
-st.caption("© 2026 Eng. Arzaq Al-Tairy | ZField v0.7")
+st.markdown("""
+<div style="text-align:center;color:#64748B;font-size:13px;margin-top:30px;border-top:1px solid #E2E8F0;padding-top:14px;">
+© 2026 Eng. Arzaq Al-Tairy &nbsp;|&nbsp; ZField v0.8 &nbsp;|&nbsp; Screening tool - confirm with well tests before execution
+</div>
+""", unsafe_allow_html=True)
