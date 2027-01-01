@@ -1,7 +1,9 @@
-# ZField - Field Opportunity Ranking | v0.2
+# ZField - Field Opportunity Ranking | v0.3
 import streamlit as st
 import pandas as pd
 import numpy as np
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 st.set_page_config(page_title="ZField", layout="wide", page_icon="🛢️")
 
@@ -76,6 +78,24 @@ c4.metric("Producing Wells", int((last["Status"] == "Producing").sum()))
 st.dataframe(last[["Well", "Date", "Oil_Rate_bpd", "WaterCut_pct", "Status", "Lift", "ESP_Amps"]],
              use_container_width=True, hide_index=True)
 
+# --- Economics ---
+with st.sidebar:
+    st.header("Economics")
+    oil_price = st.number_input("Oil Price ($/bbl)", value=70.0, step=5.0)
+    cost_esp = st.number_input("ESP Pull Cost ($)", value=250000.0, step=10000.0)
+    cost_restart = st.number_input("Restart Cost ($)", value=50000.0, step=10000.0)
+    cost_shutoff = st.number_input("Shut-off Cost ($)", value=150000.0, step=10000.0)
+    cost_stim = st.number_input("Stimulation Cost ($)", value=120000.0, step=10000.0)
+
+ECON = {
+    "Dead - ESP Failure": (cost_esp, 0.80, 0.70),
+    "Shut-in": (cost_restart, 0.70, 0.60),
+    "Water Breakthrough": (cost_shutoff, 0.40, 0.50),
+    "ESP at Risk": (cost_esp, 0.50, 0.60),
+    "Sudden Drop - Skin?": (cost_stim, 0.60, 0.65),
+    "Monitor": (0.0, 0.0, 0.0),
+}
+
 # --- Opportunity Ranking ---
 st.markdown("### Opportunity Ranking")
 
@@ -136,14 +156,60 @@ for well, g in df.groupby("Well"):
         reasons.append("Stable decline")
     if deferred > 0 and last["Status"] == "Producing":
         reasons.append(f"Deferred ~{deferred:.0f} bpd")
+    cost, rec_factor, p_success = ECON[cat]
+    gain_bpd = deferred * rec_factor
+    annual_value = gain_bpd * 365 * oil_price
+    expected_value = annual_value * p_success - cost
+    payout_days = cost / (gain_bpd * oil_price) if gain_bpd > 0 and cost > 0 else 0
     rows.append({"Well": well, "Score": round(score, 1), "Category": cat,
-                 "Deferred_bpd": round(deferred, 0), "WC_now": round(wc_now, 0),
+                 "Deferred_bpd": round(deferred, 0), "Gain_bpd": round(gain_bpd, 0),
+                 "WC_now": round(wc_now, 0),
                  "Drop_pct": round(max(drop_pct, step_drop), 0), "Action": action,
+                 "Cost_USD": int(cost), "Payout_days": round(payout_days, 0),
+                 "Expected_Value_USD": round(expected_value, 0),
                  "Reason": "; ".join(reasons)})
 
-rank = pd.DataFrame(rows).sort_values("Score", ascending=False).reset_index(drop=True)
+rank = pd.DataFrame(rows).sort_values("Expected_Value_USD", ascending=False).reset_index(drop=True)
 rank.index += 1
 st.dataframe(rank, use_container_width=True)
 st.download_button("Download Ranking (.csv)", rank.to_csv().encode("utf-8"),
                    "zfield_ranking.csv", "text/csv", use_container_width=True)
-st.caption("© 2026 Eng. Arzaq Al-Tairy | ZField v0.2")
+
+# --- Well Card ---
+st.markdown("### Well Card")
+selected = st.selectbox("Select Well", rank["Well"].tolist())
+info = rank[rank["Well"] == selected].iloc[0]
+w = df[df["Well"] == selected].sort_values("Date")
+w_last = w.iloc[-1]
+
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Category", info["Category"])
+c2.metric("Status", w_last["Status"])
+c3.metric("Oil Rate", f"{w_last['Oil_Rate_bpd']:,.0f} bpd")
+c4.metric("Water Cut", f"{w_last['WaterCut_pct']:.0f}%")
+st.info(f"**Action:** {info['Action']}  |  **Reason:** {info['Reason']}  |  "
+        f"**Deferred:** {info['Deferred_bpd']:.0f} bpd  |  "
+        f"**Expected Value:** ${info['Expected_Value_USD']:,.0f}  |  "
+        f"**Payout:** {info['Payout_days']:.0f} days")
+
+show_amps = st.checkbox("Show ESP Amps", value=True)
+fig = make_subplots(specs=[[{"secondary_y": True}]])
+fig.add_trace(go.Scatter(x=w["Date"], y=w["Oil_Rate_bpd"], name="Oil (bpd)",
+                         line=dict(color="#1E3A8A", width=2.5)), secondary_y=False)
+fig.add_trace(go.Scatter(x=w["Date"], y=w["WaterCut_pct"], name="Water Cut (%)",
+                         line=dict(color="#0EA5E9", width=2)), secondary_y=True)
+if show_amps and w["ESP_Amps"].notna().any():
+    fig.add_trace(go.Scatter(x=w["Date"], y=w["ESP_Amps"], name="ESP Amps",
+                             line=dict(color="#F97316", width=1.5, dash="dot")), secondary_y=True)
+changes = w[w["Status"] != w["Status"].shift()]
+for _, r in changes.iloc[1:].iterrows():
+    fig.add_vline(x=r["Date"], line_dash="dash", line_color="red", opacity=0.6)
+    fig.add_annotation(x=r["Date"], y=1.02, yref="paper", text=r["Status"],
+                       showarrow=False, font=dict(color="red", size=11))
+fig.update_layout(title=f"{selected} - Production History", height=450,
+                  hovermode="x unified", legend=dict(orientation="h", y=1.12))
+fig.update_yaxes(title_text="Oil Rate (bpd)", secondary_y=False)
+fig.update_yaxes(title_text="Water Cut (%) / ESP Amps", secondary_y=True)
+st.plotly_chart(fig, use_container_width=True)
+
+st.caption("© 2026 Eng. Arzaq Al-Tairy | ZField v0.3")
