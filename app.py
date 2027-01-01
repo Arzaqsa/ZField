@@ -1,4 +1,4 @@
-# ZField - Field Opportunity Ranking | v0.3
+# ZField - Field Opportunity Ranking | v0.4
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -158,7 +158,7 @@ for well, g in df.groupby("Well"):
         reasons.append(f"Deferred ~{deferred:.0f} bpd")
     cost, rec_factor, p_success = ECON[cat]
     gain_bpd = deferred * rec_factor
-    annual_value = gain_bpd * 365 * oil_price
+    annual_value = gain_bpd * 365 * oil_price * 0.85  # decline-adjusted average
     expected_value = annual_value * p_success - cost
     payout_days = cost / (gain_bpd * oil_price) if gain_bpd > 0 and cost > 0 else 0
     rows.append({"Well": well, "Score": round(score, 1), "Category": cat,
@@ -174,6 +174,32 @@ rank.index += 1
 st.dataframe(rank, use_container_width=True)
 st.download_button("Download Ranking (.csv)", rank.to_csv().encode("utf-8"),
                    "zfield_ranking.csv", "text/csv", use_container_width=True)
+
+# --- Intervention Portfolio ---
+st.markdown("### Intervention Portfolio")
+budget = st.slider("Budget ($)", 0, 2000000, 1000000, step=50000)
+candidates = rank[rank["Expected_Value_USD"] > 0].copy()
+candidates["EV_per_Dollar"] = candidates["Expected_Value_USD"] / candidates["Cost_USD"]
+candidates = candidates.sort_values("EV_per_Dollar", ascending=False)
+selected_rows, spent = [], 0
+for _, r in candidates.iterrows():
+    if spent + r["Cost_USD"] <= budget:
+        selected_rows.append(r)
+        spent += r["Cost_USD"]
+portfolio = pd.DataFrame(selected_rows)
+if len(portfolio):
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Interventions", len(portfolio))
+    c2.metric("Total Cost", f"${spent:,.0f}")
+    c3.metric("Expected Gain", f"{portfolio['Gain_bpd'].sum():,.0f} bpd")
+    c4.metric("Expected Value", f"${portfolio['Expected_Value_USD'].sum():,.0f}")
+    st.dataframe(portfolio[["Well", "Category", "Gain_bpd", "Cost_USD",
+                            "Payout_days", "Expected_Value_USD"]],
+                 use_container_width=True, hide_index=True)
+    if (portfolio["Payout_days"] < 7).any():
+        st.warning("Payout under 7 days: check restart cost and deferred rate assumptions.")
+else:
+    st.info("No interventions fit this budget.")
 
 # --- Well Card ---
 st.markdown("### Well Card")
@@ -212,4 +238,4 @@ fig.update_yaxes(title_text="Oil Rate (bpd)", secondary_y=False)
 fig.update_yaxes(title_text="Water Cut (%) / ESP Amps", secondary_y=True)
 st.plotly_chart(fig, use_container_width=True)
 
-st.caption("© 2026 Eng. Arzaq Al-Tairy | ZField v0.3")
+st.caption("© 2026 Eng. Arzaq Al-Tairy | ZField v0.4")
